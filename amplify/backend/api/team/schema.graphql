@@ -297,7 +297,8 @@ input PermissionsInput {
 }
 
 input CreateRequestOnBehalfInput {
-  username: String!
+  # Identity Center userName; when omitted the user is looked up by email
+  username: String
   email: String!
   accountId: String!
   accountName: String!
@@ -308,6 +309,28 @@ input CreateRequestOnBehalfInput {
   justification: String
   ticketNo: String
   session_duration: String
+  # Email of the person who already approved the request; must be a TEAM approver for the account
+  # (see getApproversForAccount). TEAM then skips its own approval workflow
+  approvedBy: String
+}
+
+# Request fields readable by machine clients (requests has field-level auth they do not match)
+type RequestStatus {
+  id: ID!
+  status: String
+  email: String
+  accountId: String
+  accountName: String
+  role: String
+  roleId: String
+  startTime: AWSDateTime
+  duration: String
+  endTime: AWSDateTime
+  approver: String
+  revoker: String
+  requestedBy: String
+  createdAt: AWSDateTime
+  updatedAt: AWSDateTime
 }
 
 type Mutation {
@@ -319,7 +342,11 @@ type Mutation {
   @auth(rules: [{ allow: private, provider: iam} { allow: private }])
   createRequestOnBehalf(input: CreateRequestOnBehalfInput!): requests
   @function(name: "teamcreateRequestOnBehalf-${env}")
-  @auth(rules: [{ allow: groups, groupClaim: "scope", groups: ["api/admin"] }])
+  @auth(rules: [{ allow: groups, groupClaim: "scope", groups: ["api/admin", "api/requests"] }])
+  # Ends an active ("in progress") session created through createRequestOnBehalf
+  revokeRequestOnBehalf(id: ID!, revokedBy: String!, comment: String): RequestStatus
+  @function(name: "teamcreateRequestOnBehalf-${env}")
+  @auth(rules: [{ allow: groups, groupClaim: "scope", groups: ["api/admin", "api/requests"] }])
 }
 
 type Subscription {
@@ -395,7 +422,15 @@ type Query {
     @auth(rules: [{ allow: private }])
   getEligibilityForUser(email: String!): EligibilityResult
     @function(name: "teamgetEligibilityForUser-${env}")
-    @auth(rules: [{ allow: groups, groupClaim: "scope", groups: ["api/admin"] }])
+    @auth(rules: [{ allow: groups, groupClaim: "scope", groups: ["api/admin", "api/requests"] }])
+  # Emails of TEAM approvers for an account (approver groups on the account or its parent OU)
+  getApproversForAccount(accountId: String!): [String!]!
+    @function(name: "teamcreateRequestOnBehalf-${env}")
+    @auth(rules: [{ allow: groups, groupClaim: "scope", groups: ["api/admin", "api/requests"] }])
+  # Status of a request created through createRequestOnBehalf
+  getRequestOnBehalf(id: ID!): RequestStatus
+    @function(name: "teamcreateRequestOnBehalf-${env}")
+    @auth(rules: [{ allow: groups, groupClaim: "scope", groups: ["api/admin", "api/requests"] }])
 }
 
 # A request is eligible when its accountId and roleId appear in the same entitlement

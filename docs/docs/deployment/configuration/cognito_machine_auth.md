@@ -14,7 +14,7 @@ The TEAM Cognito machine authentication configuration is an optional configurati
 
 The **api-machine-auth.sh** bash script in the **deployment** folder performs the following actions within the **TEAM_ACCOUNT**:
 
-- Creates a Resource Server with an id of `api` on the Cognito User Pool with a custom scope of `admin`.
+- Creates a Resource Server with an id of `api` on the Cognito User Pool with the custom scopes `admin` and `requests`.
 - Creates a User Pool Client on the Cognito User Pool with client secret generation enabled along with the other needed configuration for machine auth flows and allows it access to the `api/admin` custom scope.
 
 > Ensure that the named profile for the **TEAM Deployment account** has sufficient permissions before executing the **api-machine-auth.sh** script
@@ -61,3 +61,34 @@ In order to use machine authentication on the Graph API, you need:
 1. Obtain the client Id and Secret from the Cognito User Pool Client named `machine_auth` or using the **get-machine-auth-credentials.sh** script.
 2. Use these to obtain a token from the token endpoint for the Cognito User Pool. This process is detailed in the [AWS Cognito Guide](https://docs.aws.amazon.com/cognito/latest/developerguide/token-endpoint.html).
 3. Use this token in the `Authorization` header when making calls to the TEAM Graph API. 
+
+### Requesting access on behalf of users
+
+The `api/requests` scope only allows the on-behalf access request operations below. Give an integration such as a Slack app a client limited to this scope instead of `api/admin`, which can also change eligibility policies, approvers, and settings. Request only one scope per token: TEAM matches the token's `scope` claim as a single value.
+
+| Operation | Purpose |
+| --- | --- |
+| `getEligibilityForUser(email)` | Lists the accounts and permission sets a user can request, one entry per eligibility policy, and the maximum duration. |
+| `getApproversForAccount(accountId)` | Lists the emails of the TEAM approvers for an account: members of the approver groups set on the account or its parent OU. |
+| `createRequestOnBehalf(input)` | Creates a request for a user. `username` is optional; without it, TEAM finds the user by `email`. |
+| `getRequestOnBehalf(id)` | Returns the status of a request created on behalf of a user. |
+| `revokeRequestOnBehalf(id, revokedBy, comment)` | Ends an active (`in progress`) session created on behalf of a user. |
+
+TEAM approvers stay the only source of approvers. When the integration collects the approval itself, it sends approval requests to the people returned by `getApproversForAccount` and passes the approver's email in `approvedBy`. TEAM checks that the approver is a TEAM approver for the account and is not the requester, records the approver, and skips its own approval workflow. `teamRouter` checks the approver again against the approvers stored on the request, and sets the request to `error` if the check fails. TEAM still checks the request against the user's eligibility and the TEAM settings before granting access.
+
+To follow requests after creation, enable SNS notifications in TEAM settings and subscribe the integration to the notification topic, or poll `getRequestOnBehalf`.
+
+If the `api` resource server already exists, add the `requests` scope and create a client limited to it:
+
+```sh
+aws cognito-idp update-resource-server --user-pool-id <user-pool-id> \
+  --identifier api --name api \
+  --scopes "ScopeName=admin,ScopeDescription=Provides Admin access to machine authentication flows" \
+           "ScopeName=requests,ScopeDescription=Provides access to on-behalf access request operations only"
+
+aws cognito-idp create-user-pool-client --user-pool-id <user-pool-id> \
+  --client-name access_requests --generate-secret \
+  --allowed-o-auth-flows client_credentials \
+  --allowed-o-auth-scopes "api/requests" \
+  --allowed-o-auth-flows-user-pool-client
+```

@@ -32,7 +32,8 @@ aws cognito-idp create-resource-server --region $REGION \
 --user-pool-id $cognitoUserpoolId \
 --identifier "api" \
 --name "api" \
---scopes "ScopeName=admin,ScopeDescription=Provides Admin access to machine authentication flows"
+--scopes "ScopeName=admin,ScopeDescription=Provides Admin access to machine authentication flows" \
+         "ScopeName=requests,ScopeDescription=Provides access to on-behalf access request operations only"
 
 # Create the user pool client with a secret access key to allow machine auth
 aws cognito-idp create-user-pool-client --region $REGION \

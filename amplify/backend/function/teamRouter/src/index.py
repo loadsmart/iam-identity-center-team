@@ -532,6 +532,16 @@ def handler(event, context):
             if approval_required:
                 approval_required = eligible["approval"]
                 request["approvalRequired"] = eligible["approval"]
+            # Only IAM principals can write approver (field-level @auth), so a pending request with an approver
+            # was approved by the caller of createRequestOnBehalf and skips TEAM's approval workflow.
+            # The approver must still be one of the account's TEAM approvers stored on the request.
+            if status == "pending" and request["approver"]:
+                approver = request["approver"].lower()
+                if approver == (request["email"] or "").lower() or approver not in [a.lower() for a in request["approvers"]]:
+                    print("Error: Invalid Approver")
+                    return updateRequest({'id': request["id"], 'status': 'error'})
+                approval_required = False
+                request["approvalRequired"] = False
             invoke_workflow(request, approval_required, notification_config, team_config)
     else:
         print("Request not updated")
