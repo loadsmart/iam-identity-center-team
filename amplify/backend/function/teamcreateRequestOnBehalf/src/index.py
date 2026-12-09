@@ -184,7 +184,7 @@ def handler(event, context):
         'owner': username,  # Required for @auth owner rules
     }
 
-    # Remove None values (DynamoDB doesn't accept None)
+    # Omit unset optional fields instead of storing them as NULL attributes (boto3 maps None to NULL)
     item = {k: v for k, v in item.items() if v is not None}
 
     print(f"Writing request to DynamoDB: {json.dumps(item)}")
