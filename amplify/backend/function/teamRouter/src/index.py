@@ -517,6 +517,10 @@ def handler(event, context):
         notification_config = settings["notification_config"]
         expiry_time = settings["expiry"]
         request = get_request_data(data, expiry_time, approval_required)
+        # Revocation removes access already granted, so it must not depend on the current duration or eligibility rules
+        if status == "revoked":
+            request["userId"] = get_user((data["username"]["S"])[4:])
+            return invoke_workflow(request, approval_required, notification_config, team_config)
         if int(request["time"]) > int(settings["max_duration"]):
             print("Error: Invalid Duration")
             input = {
@@ -532,11 +536,10 @@ def handler(event, context):
             if approval_required:
                 approval_required = eligible["approval"]
                 request["approvalRequired"] = eligible["approval"]
-            # Only IAM principals can write approver (field-level @auth), so a pending request with an approver
-            # was approved by the caller of createRequestOnBehalf and skips TEAM's approval workflow.
-            # The approver must still be one of the account's TEAM approvers stored on the request.
-            if status == "pending" and request["approver"]:
-                approver = request["approver"].lower()
+            # preApproved is not in the GraphQL schema, so only createRequestOnBehalf can set it. Such a request
+            # skips TEAM's approval workflow, but its approver must be one of the TEAM approvers stored on it.
+            if status == "pending" and data.get("preApproved", {}).get("BOOL"):
+                approver = (request["approver"] or "").lower()
                 if approver == (request["email"] or "").lower() or approver not in [a.lower() for a in request["approvers"]]:
                     print("Error: Invalid Approver")
                     return updateRequest({'id': request["id"], 'status': 'error'})

@@ -273,7 +273,8 @@
               "Action": [
                 "identitystore:GetUserId",
                 "identitystore:DescribeUser",
-                "identitystore:ListGroupMemberships"
+                "identitystore:ListGroupMemberships",
+                "identitystore:IsMemberInGroups"
               ],
               "Resource": "*"
             }

@@ -3,7 +3,6 @@
 # http: // aws.amazon.com/agreement or other written agreement between Customer and either
 # Amazon Web Services, Inc. or Amazon Web Services EMEA SARL or both.
 import os
-import json
 import uuid
 import re
 import boto3
@@ -45,13 +44,13 @@ def get_user_from_identity_center(identity_store_id, value, attribute_path='user
         return None
 
 
-def get_user_details(identity_store_id, user_id):
+def get_user_details(identity_store_id, user_id, client=None):
     """Get the stored UserName and email of an Identity Center user.
     
     Note: AWS Identity Center only supports 1 email per user.
     See: https://docs.aws.amazon.com/singlesignon/latest/IdentityStoreAPIReference/API_User.html
     """
-    client = boto3.client('identitystore')
+    client = client or boto3.client('identitystore')
     response = client.describe_user(
         IdentityStoreId=identity_store_id,
         UserId=user_id
@@ -64,6 +63,11 @@ def get_user_details(identity_store_id, user_id):
 def get_settings():
     """Get TEAM global settings"""
     return settings_table.get_item(Key={'id': 'settings'}).get('Item', {})
+
+
+def setting_required(settings, key):
+    """Same as the UI: required when no settings item exists, otherwise the saved value"""
+    return bool(settings.get(key)) if settings else True
 
 
 def validate_input(input_data, settings):
@@ -109,7 +113,7 @@ def validate_input(input_data, settings):
 
     # ticketNo must start with alphanumeric if provided (same as VTL), and is required when the TEAM setting says so (same as the UI)
     ticket_no = input_data.get('ticketNo', '')
-    if not ticket_no and settings.get('ticketNo', False):
+    if not ticket_no and setting_required(settings, 'ticketNo'):
         errors.append('Missing required field: ticketNo')
     elif ticket_no and not re.match(r'^[A-Za-z0-9]', ticket_no):
         errors.append('ticketNo must start with alphanumeric')
@@ -122,11 +126,11 @@ def validate_input(input_data, settings):
 
 
 def resolve_user_by_email(identity_store_id, email, label):
-    """Resolve an Identity Center user by email, return (UserName, email) or raise"""
+    """Resolve an Identity Center user by email, return (UserId, UserName, email) or raise"""
     user_id = get_user_from_identity_center(identity_store_id, email, 'emails.value')
     if not user_id:
         raise Exception(f"{label} not found in Identity Center")
-    return get_user_details(identity_store_id, user_id)
+    return (user_id, *get_user_details(identity_store_id, user_id))
 
 
 def get_approver_group_ids(account_id):
@@ -142,17 +146,35 @@ def get_account_approvers(identity_store_id, account_id):
     """Emails of TEAM approvers for an account, the same list teamRouter stores on the request"""
     client = boto3.client('identitystore')
     paginator = client.get_paginator('list_group_memberships')
-    approvers = []
-    for group_id in get_approver_group_ids(account_id):
+    user_ids = []
+    for group_id in dict.fromkeys(get_approver_group_ids(account_id)):
         for page in paginator.paginate(IdentityStoreId=identity_store_id, GroupId=group_id):
             for membership in page.get('GroupMemberships', []):
                 user_id = membership.get('MemberId', {}).get('UserId')
-                if not user_id:
-                    continue
-                _, email = get_user_details(identity_store_id, user_id)
-                if email and email not in approvers:
-                    approvers.append(email)
+                if user_id and user_id not in user_ids:
+                    user_ids.append(user_id)
+    approvers = []
+    for user_id in user_ids:
+        _, email = get_user_details(identity_store_id, user_id, client)
+        if email and email not in approvers:
+            approvers.append(email)
     return approvers
+
+
+def is_account_approver(identity_store_id, user_id, account_id):
+    """Check one user against the account's approver groups without listing every member"""
+    group_ids = list(dict.fromkeys(get_approver_group_ids(account_id)))
+    client = boto3.client('identitystore')
+    # IsMemberInGroups accepts at most 100 group IDs per call
+    for i in range(0, len(group_ids), 100):
+        response = client.is_member_in_groups(
+            IdentityStoreId=identity_store_id,
+            MemberId={'UserId': user_id},
+            GroupIds=group_ids[i:i + 100],
+        )
+        if any(r.get('MembershipExists') for r in response.get('Results', [])):
+            return True
+    return False
 
 
 def get_approvers_for_account(event):
@@ -183,33 +205,38 @@ def to_status(item):
     return {f: item.get(f) for f in fields}
 
 
-def update_on_behalf_request(request_id, updates, allowed_status):
-    """Update a request created through this API, only from the given status (the update triggers teamRouter)"""
+def update_on_behalf_request(request_id, client_id, updates, allowed_status):
+    """Update a request this client created, only from the given status (the update triggers teamRouter)"""
     names = {f'#{k}': k for k in updates}
     values = {f':{k}': v for k, v in updates.items()}
     values[':from'] = allowed_status
+    values[':client'] = client_id
     names['#status'] = 'status'
     try:
         response = requests_table.update_item(
             Key={'id': request_id},
             UpdateExpression='SET ' + ', '.join(f'#{k} = :{k}' for k in updates),
-            # Only requests created on behalf carry requestedBy, so UI requests stay out of reach
-            ConditionExpression='attribute_exists(requestedBy) AND #status = :from',
+            ConditionExpression='requestedBy = :client AND #status = :from',
             ExpressionAttributeNames=names,
             ExpressionAttributeValues=values,
             ReturnValues='ALL_NEW',
         )
     except requests_table.meta.client.exceptions.ConditionalCheckFailedException:
-        raise Exception(f"Request not found or not in '{allowed_status}' status")
+        raise Exception(f"Request is no longer in '{allowed_status}' status")
     return response['Attributes']
 
 
-def get_request_on_behalf(event):
-    request_id = event['arguments']['id']
-    item = requests_table.get_item(Key={'id': request_id}).get('Item')
-    if not item or 'requestedBy' not in item:
+def get_own_request(event):
+    """Get a request created by the calling client; requestedBy is only writable by this function"""
+    client_id = get_requested_by(event)
+    item = requests_table.get_item(Key={'id': event['arguments']['id']}).get('Item')
+    if client_id == 'unknown' or not item or item.get('requestedBy') != client_id:
         raise Exception("Request not found")
-    return to_status(item)
+    return item
+
+
+def get_request_on_behalf(event):
+    return to_status(get_own_request(event))
 
 
 def revoke_request_on_behalf(event):
@@ -218,12 +245,22 @@ def revoke_request_on_behalf(event):
     if not EMAIL_PATTERN.match(args.get('revokedBy') or ''):
         raise Exception("Invalid revokedBy format (must be an email)")
     comment = args.get('comment')
+    if not comment and setting_required(get_settings(), 'comments'):
+        raise Exception("Missing required field: comment")
     # Same rule as the updateRequests VTL: first character must be a letter or digit
     if comment and not re.match(r'^[^\W_]', comment):
         raise Exception("comment must start with alphanumeric")
 
+    item = get_own_request(event)
+    if item.get('status') != 'in progress':
+        raise Exception(f"Request is not in 'in progress' status (status: {item.get('status')})")
+
     identity_store_id = get_sso_instance()['IdentityStoreId']
-    revoker_username, revoker_email = resolve_user_by_email(identity_store_id, args['revokedBy'], "Revoker")
+    _, revoker_username, revoker_email = resolve_user_by_email(identity_store_id, args['revokedBy'], "Revoker")
+    # Same rule as the TEAM UI: only the requester or one of the request's approvers can revoke
+    allowed = [(item.get('email') or '').lower()] + [a.lower() for a in item.get('approvers') or []]
+    if revoker_email.lower() not in allowed:
+        raise Exception("Revoker must be the requester or an approver of this request")
 
     # Setting revoker and revokerId directly stops teamRouter from looking the revoker up in Cognito
     updates = {
@@ -234,7 +271,7 @@ def revoke_request_on_behalf(event):
     }
     if comment:
         updates['revokeComment'] = comment
-    item = update_on_behalf_request(request_id, updates, 'in progress')
+    item = update_on_behalf_request(request_id, get_requested_by(event), updates, 'in progress')
     print(f"Request {request_id} revoked by client {get_requested_by(event)}")
     return to_status(item)
 
@@ -251,7 +288,9 @@ def handler(event, context):
 
 
 def create_request_on_behalf(event):
-    print(f"Received event: {json.dumps(event)}")
+    requested_by = get_requested_by(event)
+    # Log the client and outcome only; the event carries request headers and user data
+    print(f"Received createRequestOnBehalf from client {requested_by}")
 
     input_data = event.get('arguments', {}).get('input', {})
 
@@ -275,36 +314,37 @@ def create_request_on_behalf(event):
         user_id = get_user_from_identity_center(identity_store_id, user_ref, 'emails.value')
     if not user_id:
         error_msg = f"User '{user_ref}' not found in Identity Center"
-        print(f"Validation failed: {error_msg}")
+        print("Validation failed: user not found in Identity Center")
         raise Exception(error_msg)
 
     idc_username, actual_email = get_user_details(identity_store_id, user_id)
     if not actual_email:
         error_msg = f"User '{user_ref}' has no email in Identity Center"
-        print(f"Validation failed: {error_msg}")
+        print("Validation failed: user has no email in Identity Center")
         raise Exception(error_msg)
 
     if actual_email.lower() != input_data['email'].lower():
         error_msg = f"Email mismatch: provided '{input_data['email']}' does not match Identity Center"
-        print(f"Validation failed: {error_msg}")
+        print("Validation failed: email does not match Identity Center")
         raise Exception(error_msg)
 
     # approvedBy means the caller already approved the request; teamRouter then skips TEAM's approval workflow
     approver_fields = {}
     if input_data.get('approvedBy'):
-        approver_username, approver_email = resolve_user_by_email(identity_store_id, input_data['approvedBy'], "Approver")
+        approver_id, approver_username, approver_email = resolve_user_by_email(identity_store_id, input_data['approvedBy'], "Approver")
         if approver_email.lower() == actual_email.lower():
             error_msg = "Approver cannot be the requester"
             print(f"Validation failed: {error_msg}")
             raise Exception(error_msg)
         # TEAM's approver groups are the only source of approvers; teamRouter checks again before granting
-        account_approvers = get_account_approvers(identity_store_id, input_data['accountId'])
-        if approver_email.lower() not in [a.lower() for a in account_approvers]:
+        if not is_account_approver(identity_store_id, approver_id, input_data['accountId']):
             error_msg = "Approver is not a TEAM approver for this account"
             print(f"Validation failed: {error_msg}")
             raise Exception(error_msg)
-        # Setting approver and approverId directly stops teamRouter from looking the approver up in Cognito
-        approver_fields = {'approver': approver_email, 'approverId': f"idc_{approver_username}"}
+        # Setting approver and approverId directly stops teamRouter from looking the approver up in Cognito.
+        # preApproved is not in the GraphQL schema, so only this function can set it; teamRouter requires it
+        # before skipping TEAM's approval workflow.
+        approver_fields = {'approver': approver_email, 'approverId': f"idc_{approver_username}", 'preApproved': True}
 
     # Generate request ID and timestamps
     request_id = str(uuid.uuid4())
@@ -312,8 +352,6 @@ def create_request_on_behalf(event):
 
     # Use the stored UserName, not the caller's input, so owner matches the user's Cognito username ("idc_<UserName>")
     username = f"idc_{idc_username}"
-
-    requested_by = get_requested_by(event)
 
     # Build request item
     item = {
@@ -341,11 +379,9 @@ def create_request_on_behalf(event):
     # Omit unset optional fields instead of storing them as NULL attributes (boto3 maps None to NULL)
     item = {k: v for k, v in item.items() if v is not None}
 
-    print(f"Writing request to DynamoDB: {json.dumps(item)}")
-
     # Write to DynamoDB
     requests_table.put_item(Item=item)
 
-    print(f"Request created successfully: {request_id}")
+    print(f"Request {request_id} created by client {requested_by} (pre-approved: {bool(approver_fields)})")
 
     return item

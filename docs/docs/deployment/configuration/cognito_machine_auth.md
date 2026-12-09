@@ -64,17 +64,20 @@ In order to use machine authentication on the Graph API, you need:
 
 ### Requesting access on behalf of users
 
-The `api/requests` scope only allows the on-behalf access request operations below. Give an integration such as a Slack app a client limited to this scope instead of `api/admin`, which can also change eligibility policies, approvers, and settings. Request only one scope per token: TEAM matches the token's `scope` claim as a single value.
+Among the operations that check scopes, the `api/requests` scope allows only the on-behalf access request operations below. Give an integration such as a Slack app a client limited to this scope instead of `api/admin`, which can also change eligibility policies, approvers, and settings. Operations open to any signed-in user, such as `getAccounts` and `getUsers`, also accept a token with this scope. Request only one scope per token: TEAM matches the token's `scope` claim as a single value.
 
 | Operation | Purpose |
 | --- | --- |
 | `getEligibilityForUser(email)` | Lists the accounts and permission sets a user can request, one entry per eligibility policy, and the maximum duration. |
 | `getApproversForAccount(accountId)` | Lists the emails of the TEAM approvers for an account: members of the approver groups set on the account or its parent OU. |
 | `createRequestOnBehalf(input)` | Creates a request for a user. `username` is optional; without it, TEAM finds the user by `email`. |
-| `getRequestOnBehalf(id)` | Returns the status of a request created on behalf of a user. |
-| `revokeRequestOnBehalf(id, revokedBy, comment)` | Ends an active (`in progress`) session created on behalf of a user. |
+| `getRequestOnBehalf(id)` | Returns the status of a request that the same client created. |
+| `revokeRequestOnBehalf(id, revokedBy, comment)` | Ends an active (`in progress`) session that the same client created. `revokedBy` must be the requester or one of the request's approvers. `comment` is required when the TEAM comments setting is on. Pending and scheduled requests can't be cancelled through this API. |
 
 TEAM approvers stay the only source of approvers. When the integration collects the approval itself, it sends approval requests to the people returned by `getApproversForAccount` and passes the approver's email in `approvedBy`. TEAM checks that the approver is a TEAM approver for the account and is not the requester, records the approver, and skips its own approval workflow. `teamRouter` checks the approver again against the approvers stored on the request, and sets the request to `error` if the check fails. TEAM still checks the request against the user's eligibility and the TEAM settings before granting access.
+
+> TEAM can't confirm that the person named in `approvedBy` actually approved. A client with the `api/requests` scope can grant any eligible access in the name of any TEAM approver for the account, so protect its client secret like an approver's credentials. Each request records the client in `requestedBy` for audit.
+{: .important}
 
 To follow requests after creation, enable SNS notifications in TEAM settings and subscribe the integration to the notification topic, or poll `getRequestOnBehalf`.
 

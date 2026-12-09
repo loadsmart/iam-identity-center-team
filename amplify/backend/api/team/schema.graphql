@@ -112,7 +112,16 @@ type requests
     ]
   )
   session_duration: String
+  # Machine client that created the request; only backend functions write it
   requestedBy: String
+  @auth(
+    rules: [
+      { allow: groups, groups: ["Auditors"], operations: [read] }
+      { allow: owner, operations: [read]}
+      { allow: owner, ownerField: "approver_ids", operations: [read] }
+      { allow: private, provider: iam, operations: [read, update] }
+    ]
+  )
 }
 type sessions
   @model(subscriptions: { level: off })
@@ -343,7 +352,8 @@ type Mutation {
   createRequestOnBehalf(input: CreateRequestOnBehalfInput!): requests
   @function(name: "teamcreateRequestOnBehalf-${env}")
   @auth(rules: [{ allow: groups, groupClaim: "scope", groups: ["api/admin", "api/requests"] }])
-  # Ends an active ("in progress") session created through createRequestOnBehalf
+  # Ends an active ("in progress") session this client created. revokedBy must be the requester or one of
+  # the request's approvers; comment is required when the TEAM comments setting is on
   revokeRequestOnBehalf(id: ID!, revokedBy: String!, comment: String): RequestStatus
   @function(name: "teamcreateRequestOnBehalf-${env}")
   @auth(rules: [{ allow: groups, groupClaim: "scope", groups: ["api/admin", "api/requests"] }])
@@ -427,7 +437,7 @@ type Query {
   getApproversForAccount(accountId: String!): [String!]!
     @function(name: "teamcreateRequestOnBehalf-${env}")
     @auth(rules: [{ allow: groups, groupClaim: "scope", groups: ["api/admin", "api/requests"] }])
-  # Status of a request created through createRequestOnBehalf
+  # Status of a request this client created through createRequestOnBehalf
   getRequestOnBehalf(id: ID!): RequestStatus
     @function(name: "teamcreateRequestOnBehalf-${env}")
     @auth(rules: [{ allow: groups, groupClaim: "scope", groups: ["api/admin", "api/requests"] }])
