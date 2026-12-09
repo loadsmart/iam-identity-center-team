@@ -43,8 +43,8 @@ def get_user_from_identity_center(identity_store_id, username):
         return None
 
 
-def get_user_email(identity_store_id, user_id):
-    """Get email from Identity Center user.
+def get_user_details(identity_store_id, user_id):
+    """Get the stored UserName and email of an Identity Center user.
     
     Note: AWS Identity Center only supports 1 email per user.
     See: https://docs.aws.amazon.com/singlesignon/latest/IdentityStoreAPIReference/API_User.html
@@ -55,9 +55,8 @@ def get_user_email(identity_store_id, user_id):
         UserId=user_id
     )
     emails = response.get('Emails', [])
-    if emails and emails[0].get('Value'):
-        return emails[0]['Value']
-    return None
+    email = emails[0].get('Value') if emails else None
+    return response['UserName'], email
 
 
 def validate_input(input_data):
@@ -97,9 +96,11 @@ def validate_input(input_data):
     if not input_data.get('startTime'):
         errors.append('Missing required field: startTime')
 
-    # Justification must start with alphanumeric if provided (same as VTL)
+    # Justification is required and must start with alphanumeric (same as VTL; teamRouter reads it unconditionally)
     justification = input_data.get('justification', '')
-    if justification and not re.match(r'^[\w]', justification):
+    if not justification:
+        errors.append('Missing required field: justification')
+    elif not re.match(r'^[\w]', justification):
         errors.append('justification must start with alphanumeric')
 
     # ticketNo must start with alphanumeric if provided (same as VTL)
@@ -132,7 +133,7 @@ def handler(event, context):
         print(f"Validation failed: {error_msg}")
         raise Exception(error_msg)
 
-    actual_email = get_user_email(identity_store_id, user_id)
+    idc_username, actual_email = get_user_details(identity_store_id, user_id)
     if not actual_email:
         error_msg = f"User '{input_data['username']}' has no email in Identity Center"
         print(f"Validation failed: {error_msg}")
@@ -147,8 +148,8 @@ def handler(event, context):
     request_id = str(uuid.uuid4())
     now = datetime.utcnow().isoformat() + 'Z'
 
-    # Transform username: "alice" → "idc_alice"
-    username = f"idc_{input_data['username']}"
+    # Use the stored UserName, not the caller's input, so owner matches the user's Cognito username ("idc_<UserName>")
+    username = f"idc_{idc_username}"
 
     # Get machine client ID for audit (from Cognito token claims)
     # For client-credentials tokens, client_id is in claims, not sub/username
@@ -172,7 +173,7 @@ def handler(event, context):
         'roleId': input_data['roleId'],
         'startTime': input_data['startTime'],
         'duration': input_data['duration'],
-        'justification': input_data.get('justification') or None,
+        'justification': input_data['justification'],
         'ticketNo': input_data.get('ticketNo'),
         'session_duration': input_data.get('session_duration'),
         'status': 'pending',

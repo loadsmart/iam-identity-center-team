@@ -5,7 +5,6 @@
 import os
 import re
 import boto3
-from botocore.exceptions import ClientError
 
 # Email format validation
 EMAIL_REGEX = re.compile(r'^[^@]+@[^@]+\.[^@]+$')
@@ -45,45 +44,55 @@ def get_user_by_email(identity_store_id, email):
 def list_group_memberships(identity_store_id, user_id):
     """Get all group IDs for a user"""
     client = boto3.client('identitystore')
-    try:
-        paginator = client.get_paginator('list_group_memberships_for_member')
-        pages = paginator.paginate(
-            IdentityStoreId=identity_store_id,
-            MemberId={'UserId': user_id}
-        )
-        group_ids = []
-        for page in pages:
-            for membership in page.get('GroupMemberships', []):
-                group_ids.append(membership['GroupId'])
-        return group_ids
-    except ClientError:
-        return []
+    paginator = client.get_paginator('list_group_memberships_for_member')
+    pages = paginator.paginate(
+        IdentityStoreId=identity_store_id,
+        MemberId={'UserId': user_id}
+    )
+    group_ids = []
+    for page in pages:
+        for membership in page.get('GroupMemberships', []):
+            group_ids.append(membership['GroupId'])
+    return group_ids
 
 
 def get_entitlements(entity_id):
     """Get entitlements for a user or group ID from policy table"""
-    try:
-        response = policy_table.get_item(Key={'id': entity_id})
-        return response.get('Item')
-    except ClientError:
-        return None
+    response = policy_table.get_item(Key={'id': entity_id})
+    return response.get('Item')
+
+
+_mgmt_account_id = None
+
+
+def get_mgmt_account_id():
+    """Get the organization management account ID (cached per container)"""
+    global _mgmt_account_id
+    if _mgmt_account_id is None:
+        client = boto3.client('organizations')
+        _mgmt_account_id = client.describe_organization()['Organization']['MasterAccountId']
+    return _mgmt_account_id
 
 
 def list_accounts_for_ou(ou_id):
-    """List all accounts in an OU"""
+    """List active accounts in an OU, skipping the management account unless deployed there (same as teamgetEntitlement)"""
     client = boto3.client('organizations')
+    mgmt_account_id = get_mgmt_account_id()
+    deployed_in_mgmt = os.environ['ACCOUNT_ID'] == mgmt_account_id
     accounts = []
-    try:
-        paginator = client.get_paginator('list_accounts_for_parent')
-        pages = paginator.paginate(ParentId=ou_id)
-        for page in pages:
-            for account in page.get('Accounts', []):
-                accounts.append({
-                    'id': account['Id'],
-                    'name': account['Name']
-                })
-    except ClientError:
-        pass
+    paginator = client.get_paginator('list_accounts_for_parent')
+    pages = paginator.paginate(ParentId=ou_id)
+    for page in pages:
+        for account in page.get('Accounts', []):
+            # State replaces Status (retired Sep 2026); older botocore models only parse Status
+            if (account.get('State') or account.get('Status')) != 'ACTIVE':
+                continue
+            if not deployed_in_mgmt and account['Id'] == mgmt_account_id:
+                continue
+            accounts.append({
+                'id': account['Id'],
+                'name': account['Name']
+            })
     return accounts
 
 

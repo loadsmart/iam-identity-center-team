@@ -75,6 +75,9 @@
             "REGION": {
               "Ref": "AWS::Region"
             },
+            "ACCOUNT_ID": {
+              "Ref": "AWS::AccountId"
+            },
             "POLICY_TABLE_NAME": {
               "Fn::ImportValue": {
                 "Fn::Sub": "${apiteamGraphQLAPIIdOutput}:GetAtt:EligibilityTable:Name"
@@ -213,7 +216,8 @@
             {
               "Effect": "Allow",
               "Action": [
-                "organizations:ListAccountsForParent"
+                "organizations:ListAccountsForParent",
+                "organizations:DescribeOrganization"
               ],
               "Resource": "*"
             }
