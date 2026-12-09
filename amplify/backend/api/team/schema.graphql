@@ -398,10 +398,15 @@ type Query {
     @auth(rules: [{ allow: groups, groupClaim: "scope", groups: ["api/admin"] }])
 }
 
+# A request is eligible when its accountId and roleId appear in the same entitlement
 type EligibilityResult {
+  entitlements: [EligibilityEntitlement!]!
+  maxDuration: Int!
+}
+
+type EligibilityEntitlement {
   accounts: [AccountOption!]!
   permissions: [PermissionOption!]!
-  maxDuration: Int!
   approvalRequired: Boolean!
 }
 

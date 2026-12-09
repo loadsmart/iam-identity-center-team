@@ -11,6 +11,7 @@ EMAIL_REGEX = re.compile(r'^[^@]+@[^@]+\.[^@]+$')
 
 dynamodb = boto3.resource('dynamodb')
 policy_table = dynamodb.Table(os.environ['POLICY_TABLE_NAME'])
+settings_table = dynamodb.Table(os.environ['SETTINGS_TABLE_NAME'])
 
 
 def get_sso_instance():
@@ -96,63 +97,76 @@ def list_accounts_for_ou(ou_id):
     return accounts
 
 
-def merge_eligibility(entitlements_list):
-    """Merge multiple entitlements into a single eligibility result"""
-    accounts_map = {}  # id -> name (dedup)
-    permissions_map = {}  # id -> name (dedup)
+def get_settings():
+    """Get TEAM global settings (same defaults as teamRouter.check_settings)"""
+    return settings_table.get_item(Key={'id': 'settings'}).get('Item', {})
+
+
+def sorted_options(options_map):
+    return [{'id': k, 'name': v} for k, v in sorted(options_map.items(), key=lambda x: x[1])]
+
+
+def build_eligibility(entitlements_list, settings):
+    """Build one entry per eligibility rule, mirroring how teamRouter validates requests.
+
+    teamRouter accepts a request when accountId and roleId appear in the same rule,
+    requires approval unless settings disable it or a matching rule waives it, and
+    caps duration by the largest rule duration and settings.duration.
+    """
+    approval_enabled = bool(settings.get('approval', True))
+    entries = []
     max_duration = 0
-    approval_required = True  # Default to requiring approval
 
     for entitlement in entitlements_list:
-        if not entitlement:
-            continue
-
-        # Track max duration (defensive against None/non-numeric)
-        raw_duration = entitlement.get('duration') or 0
+        # Defensive against None/non-numeric duration
         try:
-            duration = int(raw_duration)
+            duration = int(entitlement.get('duration') or 0)
         except (TypeError, ValueError):
             duration = 0
-        if duration > max_duration:
-            max_duration = duration
+        max_duration = max(max_duration, duration)
 
-        # If any entitlement doesn't require approval, set to False
-        if not entitlement.get('approvalRequired', True):
-            approval_required = False
-
-        # Collect accounts
-        for account in entitlement.get('accounts', []):
-            accounts_map[account['id']] = account['name']
-
-        # Expand OUs to accounts
+        accounts_map = {a['id']: a['name'] for a in entitlement.get('accounts', [])}
         for ou in entitlement.get('ous', []):
-            ou_accounts = list_accounts_for_ou(ou['id'])
-            for account in ou_accounts:
+            for account in list_accounts_for_ou(ou['id']):
                 accounts_map[account['id']] = account['name']
+        permissions_map = {p['id']: p['name'] for p in entitlement.get('permissions', [])}
 
-        # Collect permissions
-        for permission in entitlement.get('permissions', []):
-            permissions_map[permission['id']] = permission['name']
+        # A rule without accounts or permissions cannot produce a valid request
+        if not accounts_map or not permissions_map:
+            continue
+
+        entries.append({
+            'accounts': sorted_options(accounts_map),
+            'permissions': sorted_options(permissions_map),
+            'approvalRequired': approval_enabled and bool(entitlement.get('approvalRequired', True)),
+        })
 
     return {
-        'accounts': [{'id': k, 'name': v} for k, v in sorted(accounts_map.items(), key=lambda x: x[1])],
-        'permissions': [{'id': k, 'name': v} for k, v in sorted(permissions_map.items(), key=lambda x: x[1])],
-        'maxDuration': max_duration,
-        'approvalRequired': approval_required
+        'entitlements': entries,
+        'maxDuration': min(max_duration, int(settings.get('duration', 9))) if entries else 0,
     }
+
+
+def get_caller(event):
+    """Machine client ID for audit (client-credentials tokens carry it in claims)"""
+    identity = event.get('identity') or {}
+    claims = identity.get('claims') or {}
+    return claims.get('client_id') or identity.get('sub') or identity.get('username') or 'unknown'
 
 
 def handler(event, context):
     """Get eligibility for a user by email"""
-    print("Received getEligibilityForUser event")
+    print(f"Received getEligibilityForUser event from client {get_caller(event)}")
 
     # Extract email from arguments
     email = event.get('arguments', {}).get('email')
     if not email:
+        print("Outcome: rejected, email missing")
         raise Exception("Email is required")
 
     # Validate email format
     if not EMAIL_REGEX.match(email):
+        print("Outcome: rejected, invalid email format")
         raise Exception("Invalid email format")
 
     # Get SSO instance
@@ -162,6 +176,7 @@ def handler(event, context):
     # Look up user by email
     user_id = get_user_by_email(identity_store_id, email)
     if not user_id:
+        print("Outcome: rejected, user not found")
         # Generic error to prevent user enumeration
         raise Exception("Unable to retrieve eligibility for this user")
 
@@ -183,17 +198,7 @@ def handler(event, context):
         if group_entitlement:
             entitlements.append(group_entitlement)
 
-    if not entitlements:
-        # Return empty eligibility if no entitlements found
-        return {
-            'accounts': [],
-            'permissions': [],
-            'maxDuration': 0,
-            'approvalRequired': True
-        }
-
-    # Merge all entitlements
-    result = merge_eligibility(entitlements)
-    print(f"Eligibility: {len(result.get('accounts', []))} accounts, {len(result.get('permissions', []))} permissions")
+    result = build_eligibility(entitlements, get_settings())
+    print(f"Outcome: {len(result['entitlements'])} eligibility rule(s), max duration {result['maxDuration']}h")
 
     return result
