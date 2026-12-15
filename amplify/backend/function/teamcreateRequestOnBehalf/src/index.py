@@ -104,14 +104,14 @@ def validate_input(input_data, settings):
     if not input_data.get('startTime'):
         errors.append('Missing required field: startTime')
 
-    # Justification is required and must start with alphanumeric (same as VTL; teamRouter reads it unconditionally)
+    # Required: teamRouter reads justification unconditionally
     justification = input_data.get('justification', '')
     if not justification:
         errors.append('Missing required field: justification')
     elif not re.match(r'^[\w]', justification):
         errors.append('justification must start with alphanumeric')
 
-    # ticketNo must start with alphanumeric if provided (same as VTL), and is required when the TEAM setting says so (same as the UI)
+    # Required when the TEAM ticketNo setting is on (same as the UI)
     ticket_no = input_data.get('ticketNo', '')
     if not ticket_no and setting_required(settings, 'ticketNo'):
         errors.append('Missing required field: ticketNo')
@@ -291,17 +291,18 @@ def create_request_on_behalf(event):
     requested_by = get_requested_by(event)
     # Log the client and outcome only; the event carries request headers and user data
     print(f"Received createRequestOnBehalf from client {requested_by}")
+    if requested_by == 'unknown':
+        # Without a client identity the request could not be audited, read, or revoked through this API
+        raise Exception("Caller identity is missing")
 
     input_data = event.get('arguments', {}).get('input', {})
 
-    # Validate input format
     errors = validate_input(input_data, get_settings())
     if errors:
         error_msg = f"Invalid input: {', '.join(errors)}"
         print(f"Validation failed: {error_msg}")
         raise Exception(error_msg)
 
-    # Validate user exists in Identity Center and email matches
     sso_instance = get_sso_instance()
     identity_store_id = sso_instance['IdentityStoreId']
 
@@ -341,23 +342,19 @@ def create_request_on_behalf(event):
             error_msg = "Approver is not a TEAM approver for this account"
             print(f"Validation failed: {error_msg}")
             raise Exception(error_msg)
-        # Setting approver and approverId directly stops teamRouter from looking the approver up in Cognito.
         # preApproved is not in the GraphQL schema, so only this function can set it; teamRouter requires it
-        # before skipping TEAM's approval workflow.
         approver_fields = {'approver': approver_email, 'approverId': f"idc_{approver_username}", 'preApproved': True}
 
-    # Generate request ID and timestamps
     request_id = str(uuid.uuid4())
     now = datetime.utcnow().isoformat() + 'Z'
 
-    # Use the stored UserName, not the caller's input, so owner matches the user's Cognito username ("idc_<UserName>")
+    # Stored UserName, not the caller's input, so owner matches the user's Cognito username
     username = f"idc_{idc_username}"
 
-    # Build request item
     item = {
         'id': request_id,
         'username': username,
-        'email': input_data['email'],
+        'email': actual_email,  # Identity Center spelling, not the caller's
         'accountId': input_data['accountId'],
         'accountName': input_data['accountName'],
         'role': input_data['role'],
@@ -379,9 +376,8 @@ def create_request_on_behalf(event):
     # Omit unset optional fields instead of storing them as NULL attributes (boto3 maps None to NULL)
     item = {k: v for k, v in item.items() if v is not None}
 
-    # Write to DynamoDB
     requests_table.put_item(Item=item)
 
     print(f"Request {request_id} created by client {requested_by} (pre-approved: {bool(approver_fields)})")
 
-    return item
+    return to_status(item)

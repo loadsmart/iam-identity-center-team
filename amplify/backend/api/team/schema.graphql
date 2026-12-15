@@ -349,7 +349,8 @@ type Mutation {
   @auth(rules: [{ allow: private, provider: iam} { allow: private }])
   publishPermissions(result: PermissionInput): Permission
   @auth(rules: [{ allow: private, provider: iam} { allow: private }])
-  createRequestOnBehalf(input: CreateRequestOnBehalfInput!): requests
+  # Returns RequestStatus, not requests: machine clients cannot read the fields of requests that have field-level auth
+  createRequestOnBehalf(input: CreateRequestOnBehalfInput!): RequestStatus
   @function(name: "teamcreateRequestOnBehalf-${env}")
   @auth(rules: [{ allow: groups, groupClaim: "scope", groups: ["api/admin", "api/requests"] }])
   # Ends an active ("in progress") session this client created. revokedBy must be the requester or one of

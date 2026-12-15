@@ -158,41 +158,32 @@ def handler(event, context):
     """Get eligibility for a user by email"""
     print(f"Received getEligibilityForUser event from client {get_caller(event)}")
 
-    # Extract email from arguments
     email = event.get('arguments', {}).get('email')
     if not email:
         print("Outcome: rejected, email missing")
         raise Exception("Email is required")
 
-    # Validate email format
     if not EMAIL_REGEX.match(email):
         print("Outcome: rejected, invalid email format")
         raise Exception("Invalid email format")
 
-    # Get SSO instance
     sso_instance = get_sso_instance()
     identity_store_id = sso_instance['IdentityStoreId']
 
-    # Look up user by email
     user_id = get_user_by_email(identity_store_id, email)
     if not user_id:
         print("Outcome: rejected, user not found")
         # Generic error to prevent user enumeration
         raise Exception("Unable to retrieve eligibility for this user")
 
-    # Get user's group memberships
     group_ids = list_group_memberships(identity_store_id, user_id)
     print(f"User {user_id} is in {len(group_ids)} group(s)")
 
-    # Collect entitlements for user and all their groups
     entitlements = []
-
-    # Check user-level entitlements
     user_entitlement = get_entitlements(user_id)
     if user_entitlement:
         entitlements.append(user_entitlement)
 
-    # Check group-level entitlements
     for group_id in group_ids:
         group_entitlement = get_entitlements(group_id)
         if group_entitlement:

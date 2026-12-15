@@ -70,7 +70,7 @@ Among the operations that check scopes, the `api/requests` scope allows only the
 | --- | --- |
 | `getEligibilityForUser(email)` | Lists the accounts and permission sets a user can request, one entry per eligibility policy, and the maximum duration. |
 | `getApproversForAccount(accountId)` | Lists the emails of the TEAM approvers for an account: members of the approver groups set on the account or its parent OU. |
-| `createRequestOnBehalf(input)` | Creates a request for a user. `username` is optional; without it, TEAM finds the user by `email`. |
+| `createRequestOnBehalf(input)` | Creates a request for a user and returns its `id` and status fields. `username` is optional; without it, TEAM finds the user by `email`. |
 | `getRequestOnBehalf(id)` | Returns the status of a request that the same client created. |
 | `revokeRequestOnBehalf(id, revokedBy, comment)` | Ends an active (`in progress`) session that the same client created. `revokedBy` must be the requester or one of the request's approvers. `comment` is required when the TEAM comments setting is on. Pending and scheduled requests can't be cancelled through this API. |
 
