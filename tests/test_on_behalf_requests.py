@@ -28,16 +28,17 @@ OTHER_CLIENT = {"claims": {"client_id": "other-app"}}
 
 
 def load(function_name, env, stub_modules=()):
+    stubs = {}
     for name in stub_modules:
-        module = types.ModuleType(name)
-        module.AWSV4Sign = object
-        sys.modules.setdefault(name, module)
+        stubs[name] = types.ModuleType(name)
+        stubs[name].AWSV4Sign = object
     path = FUNCTIONS / function_name / "src" / "index.py"
     spec = importlib.util.spec_from_file_location(function_name, path)
     module = importlib.util.module_from_spec(spec)
     sso = mock.MagicMock()
     sso.list_instances.return_value = {"Instances": [{"IdentityStoreId": "d-1", "InstanceArn": "arn"}]}
-    with mock.patch.dict(os.environ, env), mock.patch("boto3.resource"), mock.patch("boto3.client", return_value=sso):
+    with mock.patch.dict(sys.modules, stubs), mock.patch.dict(os.environ, env), \
+            mock.patch("boto3.resource"), mock.patch("boto3.client", return_value=sso):
         spec.loader.exec_module(module)
     return module
 
@@ -76,13 +77,29 @@ class OnBehalfTest(unittest.TestCase):
             "roleId": "arn:aws:sso:::permissionSet/ssoins-1234567890abcdef/ps-1234567890abcdef",
             "startTime": "2026-01-01T00:00:00Z", "duration": "2", "justification": "deploy fix", **overrides}
         event = {"fieldName": "createRequestOnBehalf", "arguments": {"input": request}, "identity": identity}
-        return quiet(self.m.handler, event, None)
+        self.returned = quiet(self.m.handler, event, None)
+        return self.m.requests_table.put_item.call_args.kwargs["Item"]
+
+    def test_create_returns_only_request_status_fields(self):
+        stored = self.create(approvedBy="bob@example.com")
+        self.assertEqual(self.returned["id"], stored["id"])
+        self.assertEqual((self.returned["status"], self.returned["approver"]), ("pending", "bob@example.com"))
+        for field in ("justification", "username", "owner", "preApproved", "approverId"):
+            self.assertNotIn(field, self.returned)
 
     def test_valid_approver_marks_request_pre_approved(self):
         item = self.create(approvedBy="Bob@example.com")
         self.assertTrue(item["preApproved"])
         self.assertEqual((item["approver"], item["approverId"]), ("bob@example.com", "idc_bob"))
         self.assertEqual(item["requestedBy"], "slack-app")
+
+    def test_stores_identity_center_email_spelling(self):
+        self.assertEqual(self.create(email="Alice@Example.COM")["email"], "alice@example.com")
+
+    def test_create_requires_a_client_identity(self):
+        with self.assertRaisesRegex(Exception, "identity"):
+            self.create(identity={})
+        self.m.requests_table.put_item.assert_not_called()
 
     def test_without_approver_request_is_not_pre_approved(self):
         item = self.create()
@@ -152,7 +169,7 @@ class RouterTest(unittest.TestCase):
                     "REVOKE_SM": "revoke", "REJECT_SM": "reject"})
         self.r = load("teamRouter", env, stub_modules=("requests", "requests_aws_sign"))
 
-    def run_router(self, eligible=True, **fields):
+    def run_router(self, eligible=True, old_status="pending", old_fields=(), **fields):
         item = {"id": "r1", "status": "pending", "username": "idc_alice", "email": "alice@example.com",
                 "accountId": ACCOUNT_ID, "accountName": "acct", "role": "RO", "roleId": "ps-1", "duration": "2",
                 "startTime": "2026-01-01T00:00:00Z", "justification": "x", "approvers": ["bob@example.com"], **fields}
@@ -164,14 +181,24 @@ class RouterTest(unittest.TestCase):
                 image[key] = {"L": [{"S": v} for v in value]}
             else:
                 image[key] = {"S": value}
+        image = {key: value for key, value in image.items() if fields.get(key, "") is not None}
         calls = []
+        self.updates = []
+
+        def update(request):
+            self.updates.append(request)
+            calls.append(request.get("status", "update"))
         settings = {"approval_required": True, "notification_config": {}, "expiry": 3600, "max_duration": "9"}
         with mock.patch.object(self.r, "check_settings", return_value=settings), \
                 mock.patch.object(self.r, "get_user", return_value="uid-alice"), \
                 mock.patch.object(self.r, "get_eligibility", return_value={"approval": True} if eligible else None), \
                 mock.patch.object(self.r, "invoke_approval_sm", side_effect=lambda req, sm, *a: calls.append(sm)), \
-                mock.patch.object(self.r, "updateRequest", side_effect=lambda i: calls.append(i["status"])):
-            quiet(self.r.handler, {"Records": [{"dynamodb": {"NewImage": image}}]}, None)
+                mock.patch.object(self.r, "get_email", return_value="bob@example.com"), \
+                mock.patch.object(self.r, "updateRequest", side_effect=update):
+            record = {"NewImage": image}
+            if old_status:
+                record["OldImage"] = {"status": {"S": old_status}, **{f: {"S": "x"} for f in old_fields}}
+            quiet(self.r.handler, {"Records": [{"dynamodb": record}]}, None)
         return calls
 
     def test_pre_approved_request_is_scheduled(self):
@@ -186,8 +213,78 @@ class RouterTest(unittest.TestCase):
         self.assertEqual(self.run_router(approver="bob@example.com"), ["approval"])
 
     def test_revoke_does_not_depend_on_current_eligibility(self):
-        calls = self.run_router(eligible=False, status="revoked", revoker="bob@example.com", duration="99")
+        calls = self.run_router(eligible=False, old_status="in progress", status="revoked",
+                                revoker="bob@example.com", duration="99")
         self.assertEqual(calls, ["revoke"])
+
+    def test_revoke_of_a_request_that_was_never_active_is_ignored(self):
+        for old_status in ("pending", "rejected", "error", "ended", None):
+            calls = self.run_router(old_status=old_status, status="revoked", revoker="bob@example.com")
+            self.assertEqual(calls, [], old_status)
+
+    def test_revoke_of_a_scheduled_session_ends_it_without_the_revoke_workflow(self):
+        calls = self.run_router(old_status="scheduled", status="revoked", revokerId="idc_bob")
+        self.assertEqual(calls, ["update"])
+        self.assertEqual(self.updates[0]["revoker"], "bob@example.com")
+        self.assertIn("endTime", self.updates[0])
+        # The follow-up record carries the end time, so nothing is removed from Identity Center
+        calls = self.run_router(old_status="revoked", status="revoked", revokerId="idc_bob",
+                                revoker="bob@example.com", endTime="2026-01-01T00:00:00.000Z")
+        self.assertEqual(calls, [])
+
+    def test_revoke_of_an_active_session_runs_after_the_follow_up(self):
+        calls = self.run_router(old_status="revoked", status="revoked", revokerId="idc_bob", revoker="bob@example.com")
+        self.assertEqual(calls, ["revoke"])
+
+    def test_approving_a_rejected_request_is_ignored(self):
+        # The approver stored by the rejection must not let the requester approve it later
+        for old_status in ("rejected", "ended", "cancelled", "error", None):
+            calls = self.run_router(old_status=old_status, status="approved", approver="bob@example.com")
+            self.assertEqual(calls, [], old_status)
+
+    def test_repeating_a_status_starts_no_workflow(self):
+        # A second user write shows the same old and new status and already has the approver or revoker
+        calls = self.run_router(old_status="approved", old_fields=("approver",), status="approved",
+                                approver="bob@example.com")
+        self.assertEqual(calls, [])
+        calls = self.run_router(old_status="revoked", old_fields=("revoker",), status="revoked",
+                                revoker="bob@example.com")
+        self.assertEqual(calls, [])
+        self.assertEqual(self.run_router(old_status="cancelled", status="cancelled"), [])
+
+    def test_reject_and_cancel_only_from_pending(self):
+        calls = self.run_router(old_status="rejected", status="rejected", approver="bob@example.com")
+        self.assertEqual(calls, ["reject"])
+        self.assertEqual(self.run_router(old_status="pending", status="cancelled"), ["reject"])
+        self.assertEqual(self.run_router(old_status="in progress", status="cancelled"), [])
+        self.assertEqual(self.run_router(old_status="scheduled", status="rejected", approver="bob@example.com"), [])
+
+    def test_record_without_status_is_ignored(self):
+        self.assertEqual(self.run_router(status=None), [])
+
+    def test_approval_from_pending_is_scheduled(self):
+        calls = self.run_router(old_status="pending", status="approved", approver="bob@example.com")
+        self.assertEqual(calls, ["schedule"])
+        # The router's own follow-up event keeps the status and must still be processed
+        calls = self.run_router(old_status="approved", status="approved", approver="bob@example.com")
+        self.assertEqual(calls, ["schedule"])
+
+    def test_self_approval_is_detected_without_case(self):
+        calls = self.run_router(old_status="approved", status="approved", approver="Alice@Example.com")
+        self.assertEqual(calls, ["error"])
+
+    def test_workflow_start_failures_propagate(self):
+        class AlreadyExists(Exception):
+            pass
+        sfn = mock.MagicMock()
+        sfn.exceptions.ExecutionAlreadyExists = AlreadyExists
+        request = {"id": "r1"}
+        with mock.patch("boto3.client", return_value=sfn):
+            sfn.start_execution.side_effect = AlreadyExists()
+            self.assertIsNone(quiet(self.r.invoke_approval_sm, request, "revoke", {}, {}))
+            sfn.start_execution.side_effect = RuntimeError("throttled")
+            with self.assertRaises(RuntimeError):
+                quiet(self.r.invoke_approval_sm, request, "revoke", {}, {})
 
 
 if __name__ == "__main__":

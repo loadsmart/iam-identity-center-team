@@ -7,8 +7,13 @@ $util.qr($ctx.stash.defaultValues.put("updatedAt", $updatedAt))
     	$util.error('Invalid input')
 #end
 
+## A null status would remove the attribute that teamRouter and the workflows rely on.
+#if ($ctx.args.input.containsKey("status") && $util.isNull($ctx.args.input.status))
+    $util.error('Invalid input')
+#end
+
 ## Users may only approve, reject, cancel, or revoke. Moving a request back to pending would replay it (status changes run as IAM).
-#if ($ctx.args.input.status && $util.authType() == "User Pool Authorization" && !$util.matches("^(approved|rejected|cancelled|revoked)$", $ctx.args.input.status))
+#if (!$util.isNull($ctx.args.input.status) && $util.authType() == "User Pool Authorization" && !$util.matches("^(approved|rejected|cancelled|revoked)$", $ctx.args.input.status))
     $util.error('Invalid input')
 #end
 
