@@ -9,6 +9,7 @@ import requests
 from botocore.exceptions import ClientError
 from requests_aws_sign import AWSV4Sign
 import asyncio
+from datetime import datetime, timezone
 from botocore.config import Config
     
 policy_table_name = os.getenv("POLICY_TABLE_NAME")
@@ -175,7 +176,7 @@ def updateRequest(input):
             print('Error attempting to query AppSync')
             print(response['errors'])
         else:
-            print(response)
+            print('Mutation successful')
             return response
     except Exception as exception:
         print('Error with Query')
@@ -220,8 +221,9 @@ def invoke_approval_sm(request, sm_arn, notification_config, team_config):
             stateMachineArn=sm_arn,
             name=request["id"],
             input=(json.dumps({**request, **notification_config, **team_config})))
-    except ClientError as e:
-        print(e.response['Error']['Message'])
+    except sfn_client.exceptions.ExecutionAlreadyExists:
+        # Executions are named after the request; other start failures propagate so Lambda retries the record
+        print("Workflow already started for this request")
     else:
         sfn_arn = response.get('executionArn')
         return sfn_arn
@@ -320,13 +322,15 @@ def check_settings():
         
 def invoke_workflow(request, approval_required, notification_config, team_config):
     workflow = None
+    # Cognito, Identity Center and API callers can spell the same email with different case
+    self_review = (request["email"] or "").lower() == (request["approver"] or "").lower()
     if approval_required and request["status"] == "pending":
         print("sending approval")
         workflow = approval
-    elif approval_required and request["status"] == "approved" and request["email"] != request["approver"]:
+    elif approval_required and request["status"] == "approved" and not self_review:
         print("scheduling session")
         workflow = schedule
-    elif approval_required and request["status"] == "rejected" and request["email"] != request["approver"]:
+    elif approval_required and request["status"] == "rejected" and not self_review:
         print("rejecting request")
         workflow = reject
     elif request["status"] == "revoked":
@@ -338,7 +342,7 @@ def invoke_workflow(request, approval_required, notification_config, team_config
     elif request["status"] == "cancelled":
         print("cancelling request")
         workflow = reject
-    elif approval_required and request["status"] in ["approved","rejected"] and request["email"] == request["approver"]:
+    elif approval_required and request["status"] in ["approved","rejected"] and self_review:
         print("Error: Invalid Approver")
         input = {
                 'id': request["id"],
@@ -505,18 +509,62 @@ def request_is_updated(status,data,username,request_id):
         updated = True
     return updated
 
+# Statuses a user can set through updateRequests, and the stored status each one may follow
+USER_STATUS_CHANGES = {
+    "approved": ["pending"],
+    "rejected": ["pending"],
+    "cancelled": ["pending"],
+    "revoked": ["in progress", "scheduled"],
+}
+# The email field the router adds in its own follow-up update
+FOLLOW_UP_FIELD = {"approved": "approver", "rejected": "approver", "revoked": "revoker"}
+
+def end_scheduled_session(request_id, data):
+    # Nothing is granted yet, so the revoke workflow would delete an assignment that TEAM did not create
+    update = {'id': request_id, 'endTime': datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%S.%f')[:-3] + 'Z'}
+    if "revoker" not in data and "revokerId" in data:
+        update['revoker'] = get_email(data["revokerId"]["S"])
+    return updateRequest(update)
+
 def handler(event, context):
-    data = event["Records"].pop()["dynamodb"]["NewImage"]
+    record = event["Records"].pop()["dynamodb"]
+    data = record["NewImage"]
     print("Checking if request is updated")
-    status = data["status"]["S"]
+    status = data.get("status", {}).get("S")
+    if not status:
+        print("Request has no status, ignoring")
+        return
     username = data["username"]["S"]
     request_id = data["id"]["S"]
+    old_image = record.get("OldImage", {})
+    old_status = old_image.get("status", {}).get("S")
+    if status in USER_STATUS_CHANGES:
+        if status != old_status:
+            if old_status not in USER_STATUS_CHANGES[status]:
+                # The status is left as written: correcting it here would race with later writes
+                print(f"Ignoring invalid status change from {old_status} to {status}")
+                return
+            if status == "revoked" and old_status == "scheduled":
+                return end_scheduled_session(request_id, data)
+        else:
+            # A user repeating a status must not start a workflow; only the router's own follow-up continues
+            field = FOLLOW_UP_FIELD.get(status)
+            if not field or field not in data or field in old_image:
+                print(f"Ignoring update that keeps status {status}")
+                return
+            if status == "revoked" and "endTime" in data:
+                print("Session ended before it started, nothing to revoke")
+                return
     if request_is_updated(status,data,username,request_id):
         settings = check_settings()
         approval_required = settings["approval_required"]
         notification_config = settings["notification_config"]
         expiry_time = settings["expiry"]
         request = get_request_data(data, expiry_time, approval_required)
+        # Revocation removes access already granted, so it must not depend on the current duration or eligibility rules
+        if status == "revoked":
+            request["userId"] = get_user((data["username"]["S"])[4:])
+            return invoke_workflow(request, approval_required, notification_config, team_config)
         if int(request["time"]) > int(settings["max_duration"]):
             print("Error: Invalid Duration")
             input = {
@@ -524,7 +572,7 @@ def handler(event, context):
                     'status': 'error'
                     }
             return updateRequest(input)
-        print("Received event: %s" % json.dumps(request))
+        print(f"Processing request {request_id} with status {status}")
         userId = get_user((data["username"]["S"])[4:])
         request["userId"] = userId
         eligible = get_eligibility(request, userId)
@@ -532,6 +580,14 @@ def handler(event, context):
             if approval_required:
                 approval_required = eligible["approval"]
                 request["approvalRequired"] = eligible["approval"]
+            # preApproved is not in the GraphQL schema, so only createRequestOnBehalf can set it
+            if status == "pending" and data.get("preApproved", {}).get("BOOL"):
+                approver = (request["approver"] or "").lower()
+                if approver == (request["email"] or "").lower() or approver not in [a.lower() for a in request["approvers"]]:
+                    print("Error: Invalid Approver")
+                    return updateRequest({'id': request["id"], 'status': 'error'})
+                approval_required = False
+                request["approvalRequired"] = False
             invoke_workflow(request, approval_required, notification_config, team_config)
     else:
         print("Request not updated")
