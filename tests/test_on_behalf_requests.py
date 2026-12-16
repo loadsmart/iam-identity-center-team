@@ -32,6 +32,7 @@ def load(function_name, env, stub_modules=()):
     for name in stub_modules:
         stubs[name] = types.ModuleType(name)
         stubs[name].AWSV4Sign = object
+        stubs[name].WebClient = object
     path = FUNCTIONS / function_name / "src" / "index.py"
     spec = importlib.util.spec_from_file_location(function_name, path)
     module = importlib.util.module_from_spec(spec)
@@ -201,6 +202,12 @@ class RouterTest(unittest.TestCase):
             quiet(self.r.handler, {"Records": [{"dynamodb": record}]}, None)
         return calls
 
+    def test_workflow_input_names_the_integration(self):
+        started = []
+        with mock.patch.object(self.r, "invoke_workflow", side_effect=lambda req, *a: started.append(req)):
+            self.run_router(preApproved=True, approver="bob@example.com", requestedBy="slack-app")
+        self.assertEqual(started[0]["requestedBy"], "slack-app")
+
     def test_pre_approved_request_is_scheduled(self):
         self.assertEqual(self.run_router(preApproved=True, approver="bob@example.com"), ["schedule"])
 
@@ -289,3 +296,24 @@ class RouterTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class NotificationsTest(unittest.TestCase):
+    def setUp(self):
+        self.n = load("teamNotifications", {}, stub_modules=("slack_sdk",))
+
+    def notify(self, **fields):
+        event = {"slack_notifications_enabled": True, "approvalRequired": False, "status": "pending",
+                 "grant": {"AccountAssignmentCreationStatus": {"Status": "IN_PROGRESS"}},
+                 "email": "alice@example.com", "approvers": ["bob@example.com"], "accountName": "acct",
+                 "accountId": ACCOUNT_ID, "role": "RO", "startTime": "2026-01-01T00:00:00Z", "time": "2",
+                 "justification": "x", "sso_login_url": "https://example.awsapps.com/start", **fields}
+        with mock.patch.object(self.n, "send_slack_notifications") as slack:
+            quiet(self.n.lambda_handler, event, None)
+        return slack
+
+    def test_requests_from_the_team_app_get_slack_messages(self):
+        self.assertTrue(self.notify().called)
+
+    def test_requests_from_an_integration_get_no_slack_messages(self):
+        self.assertFalse(self.notify(requestedBy="slack-app").called)
