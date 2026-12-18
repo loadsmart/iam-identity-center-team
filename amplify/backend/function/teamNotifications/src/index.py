@@ -242,7 +242,8 @@ def lambda_handler(event: dict, context):
     ses_source_arn = event.get("ses_source_arn", "")
     sns_notifications_enabled = event.get("sns_notifications_enabled", "")
     notification_topic_arn = event.get("notification_topic_arn", "")
-    slack_notifications_enabled = event.get("slack_notifications_enabled", "")
+    # The integration that created a request on behalf of a user sends its own Slack messages
+    slack_notifications_enabled = event.get("slack_notifications_enabled", "") and not event.get("requestedBy")
     if not (
         (ses_notifications_enabled and ses_source_email)
         or (sns_notifications_enabled and notification_topic_arn)

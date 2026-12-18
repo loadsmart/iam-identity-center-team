@@ -252,7 +252,9 @@ def get_request_data(data, expire, approval_required):
         "instanceARN": sso_instance['InstanceArn'],
         "approvers": [approver["S"] for approver in data.get("approvers", {}).get("L",[]) if approver["S"] != data.get("email", {}).get("S")],
         "expire": expire,
-        "approvalRequired": approval_required
+        "approvalRequired": approval_required,
+        # Set only when an integration created the request on behalf of the user
+        "requestedBy": data.get("requestedBy", {}).get("S"),
     }
     return request
 
